@@ -219,7 +219,11 @@ async def _get_or_create_user(db, session_user: SessionUser) -> User:
         )
         db.add(u)
         await db.flush()
+        from bot.database.engine import set_guild_context
         from bot.utils.promos import apply_first_touch_grants
+        # get_setting() inside the grants helper needs a guild context; web
+        # requests don't get one from a Discord interaction.
+        set_guild_context(_GUILD_ID())
         await apply_first_touch_grants(db, _GUILD_ID(), session_user.discord_id)
     return u
 
