@@ -2591,7 +2591,7 @@ class BettingCog(commands.Cog):
         if not await safe_defer(interaction, ephemeral=True):
             return
 
-        use_bridge = panem_bridge.enabled()
+        use_bridge = await panem_bridge.active()
         channel = await self._exchange_channel(interaction)
         if channel is None and not use_bridge:
             await interaction.followup.send(
@@ -2613,6 +2613,17 @@ class BettingCog(commands.Cog):
                     ephemeral=True,
                 )
                 return
+
+            cap = await panem_bridge.daily_cap() if use_bridge else 0
+            if cap:
+                used = await panem_bridge.used_today(session, user.guild_id, user.discord_id, "WITHDRAW")
+                if used + amount > cap:
+                    await interaction.followup.send(
+                        f"Daily withdrawal limit reached: **{fmt_chips(max(cap - used, 0))}** left in the "
+                        f"last 24 hours (limit {fmt_chips(cap)}).",
+                        ephemeral=True,
+                    )
+                    return
 
             rate = await get_global_rate("WITHDRAW")
             panar_amount = round(amount * rate)
@@ -2687,7 +2698,7 @@ class BettingCog(commands.Cog):
         if not await safe_defer(interaction, ephemeral=True):
             return
 
-        use_bridge = panem_bridge.enabled()
+        use_bridge = await panem_bridge.active()
         channel = await self._exchange_channel(interaction)
         if channel is None and not use_bridge:
             await interaction.followup.send(
@@ -2715,6 +2726,16 @@ class BettingCog(commands.Cog):
             chip_amount = round(amount * rate)
 
             if use_bridge and not blocked:
+                cap = await panem_bridge.daily_cap()
+                if cap:
+                    used = await panem_bridge.used_today(session, guild_id, user.discord_id, "DEPOSIT")
+                    if used + amount > cap:
+                        await interaction.followup.send(
+                            f"Daily deposit limit reached: **{max(cap - used, 0):,} Panars** left in the "
+                            f"last 24 hours (limit {cap:,}).",
+                            ephemeral=True,
+                        )
+                        return
                 # Take the Panars first; chips are only minted once the Panem Network confirms the debit.
                 transfer_id = f"sb-deposit-{guild_id}-{user.discord_id}-{uuid.uuid4().hex}"
                 result = await panem_bridge.transfer(guild_id, user.discord_id, transfer_id, -amount)

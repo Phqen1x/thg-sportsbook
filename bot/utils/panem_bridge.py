@@ -36,6 +36,39 @@ def enabled() -> bool:
     return bool(config.PANEM_NETWORK_URL and config.PANEM_NETWORK_API_KEY)
 
 
+async def active() -> bool:
+    """Configured AND not switched off by an admin (``/settings panem_bridge``)."""
+    if not enabled():
+        return False
+    import json
+    from bot.database.engine import get_setting
+    raw = await get_setting("panem_bridge_enabled")
+    return json.loads(raw) if raw else True
+
+
+async def daily_cap() -> int:
+    """Max amount per member per kind (deposit/withdraw) per rolling 24h through the bridge; 0 = no cap."""
+    import json
+    from bot.database.engine import get_setting
+    raw = await get_setting("panem_bridge_daily_cap")
+    return int(json.loads(raw)) if raw else 0
+
+
+async def used_today(session, guild_id: int, user_id: int, kind: str) -> int:
+    """Amount already moved in the last 24h (completed or still-pending requests of this kind)."""
+    from datetime import datetime, timedelta
+    from sqlalchemy import func, select
+    from bot.database.models import ChipRequest
+    since = datetime.utcnow() - timedelta(hours=24)
+    total = await session.scalar(
+        select(func.coalesce(func.sum(ChipRequest.amount), 0)).where(
+            ChipRequest.guild_id == guild_id, ChipRequest.user_id == user_id,
+            ChipRequest.kind == kind, ChipRequest.created_at >= since,
+        )
+    )
+    return int(total or 0)
+
+
 async def transfer(guild_id: int, user_id: int, transfer_id: str, delta: int) -> BridgeResult:
     """Credit (delta > 0) or debit (delta < 0) the member's Panars. Retries with the same transfer_id on
     transient failures; returns UNKNOWN if it still can't be confirmed."""

@@ -12206,6 +12206,38 @@ class AdminCog(commands.Cog):
             f"Default starting balance set to {fmt_chips(amount)}.", ephemeral=True
         )
 
+    @economy.command(
+        name="panem_bridge",
+        description="Turn the Panem Network Panars bridge on/off and set a per-member daily cap",
+    )
+    @app_commands.describe(
+        enabled="Off falls back to manual admin requests for /deposit and /withdraw",
+        daily_cap="Max per member per kind per 24h (0 = no cap)",
+    )
+    @app_commands.choices(enabled=[
+        app_commands.Choice(name="On", value="yes"), app_commands.Choice(name="Off", value="no"),
+    ])
+    @is_admin()
+    async def panem_bridge_settings(
+        self,
+        interaction: discord.Interaction,
+        enabled: app_commands.Choice[str] | None = None,
+        daily_cap: app_commands.Range[int, 0, 100_000_000] | None = None,
+    ) -> None:
+        if not await safe_defer(interaction, ephemeral=True):
+            return
+        if enabled is not None:
+            await set_setting("panem_bridge_enabled", enabled.value == "yes")
+        if daily_cap is not None:
+            await set_setting("panem_bridge_daily_cap", daily_cap)
+        from bot.utils import panem_bridge
+        state = "configured" if panem_bridge.enabled() else "NOT configured (set PANEM_NETWORK_URL/API_KEY)"
+        await interaction.followup.send(
+            f"Panem Network bridge: {state}; active: **{await panem_bridge.active()}**; "
+            f"daily cap: **{await panem_bridge.daily_cap():,}** (0 = none).",
+            ephemeral=True,
+        )
+
     @settings.command(
         name="announce",
         description="Post a Gamemaker announcement to the announcement channel",
