@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import uuid
 
 import discord
 from discord import app_commands
@@ -28,6 +29,7 @@ from bot.odds.calculator import (
 from bot.utils.action_views import build_request_view, render_request_content
 from bot.utils.exchange_rates import effective_rate, get_global_rate, member_role_ids
 from bot.utils.audit import post_bet_log
+from bot.utils import panem_bridge
 from bot.utils.payout_caps import get_payout_cap
 from bot.utils.restrictions import is_fully_restricted, is_public_bet_blocked
 from bot.utils.formatters import fmt_chips, fmt_odds, fmt_odds_with_mult, safe_defer
@@ -2589,8 +2591,9 @@ class BettingCog(commands.Cog):
         if not await safe_defer(interaction, ephemeral=True):
             return
 
+        use_bridge = await panem_bridge.active()
         channel = await self._exchange_channel(interaction)
-        if channel is None:
+        if channel is None and not use_bridge:
             await interaction.followup.send(
                 "Withdrawals aren't set up yet — ask an admin to configure the "
                 "payout channel.",
@@ -2599,6 +2602,8 @@ class BettingCog(commands.Cog):
             return
 
         member = interaction.user
+        outcome = "manual"  # "bridge" | "manual" | "refused" | "short"
+        message = ""
         async with get_session() as session:
             user = await _get_or_create_user(session, member, current_guild_id())
             if user.chips < amount:
@@ -2608,6 +2613,17 @@ class BettingCog(commands.Cog):
                     ephemeral=True,
                 )
                 return
+
+            cap = await panem_bridge.daily_cap() if use_bridge else 0
+            if cap:
+                used = await panem_bridge.used_today(session, user.guild_id, user.discord_id, "WITHDRAW")
+                if used + amount > cap:
+                    await interaction.followup.send(
+                        f"Daily withdrawal limit reached: **{fmt_chips(max(cap - used, 0))}** left in the "
+                        f"last 24 hours (limit {fmt_chips(cap)}).",
+                        ephemeral=True,
+                    )
+                    return
 
             rate = await get_global_rate("WITHDRAW")
             panar_amount = round(amount * rate)
@@ -2623,25 +2639,55 @@ class BettingCog(commands.Cog):
             session.add(req)
             await session.flush()
 
-            ping = await self._withdraw_ping(interaction)
-            content = ping + render_request_content("WITHDRAW", user.discord_id, amount, panar_amount)
-            view = build_request_view(req, user.guild_id, user.discord_id, blocked)
+            if use_bridge and not blocked:
+                result = await panem_bridge.transfer(
+                    user.guild_id, user.discord_id, f"sb-withdraw-{req.id}-{uuid.uuid4().hex[:8]}", panar_amount,
+                )
+                if result.status == panem_bridge.APPLIED:
+                    req.status = "DONE"
+                    outcome = "bridge"
+                    message = (
+                        f"Withdrew **{fmt_chips(amount)}** → **{panar_amount:,} Panars** added to your "
+                        f"Panem Network balance (now **{result.panars:,}**). Chip balance: "
+                        f"**{fmt_chips(new_balance)}**."
+                    )
+                elif result.status == panem_bridge.NO_CITIZEN:
+                    # Undo the chip debit: nothing was paid out.
+                    user.chips += amount
+                    await session.delete(req)
+                    outcome = "refused"
+                    message = "You need a Panem Network citizen profile before you can withdraw to Panars."
+                else:
+                    # Couldn't confirm whether the Panars landed. Keep the chips debited and leave the request
+                    # PENDING for an admin to verify, rather than risk paying out twice.
+                    log.error("Panem Network withdraw unconfirmed for chip request %s", req.id)
+                    if channel is None:
+                        outcome = "pending_no_channel"
+                        message = (
+                            "The Panem Network couldn't confirm the transfer. Your chips are held; "
+                            f"show an admin request **#{req.id}**."
+                        )
 
-            # Post the payout request inside the transaction: if the send fails,
-            # the chip debit rolls back so we never take chips without notifying
-            # admins to pay out the panars.
-            await channel.send(content=content, view=view)
+            if outcome == "manual":
+                ping = await self._withdraw_ping(interaction)
+                content = ping + render_request_content("WITHDRAW", user.discord_id, amount, panar_amount)
+                view = build_request_view(req, user.guild_id, user.discord_id, blocked)
 
-        await interaction.followup.send(
-            f"Withdrawal request for **{fmt_chips(amount)}** submitted. The amount "
-            f"has been debited from your balance (now **{fmt_chips(new_balance)}**) "
-            f"and an admin will pay out **{panar_amount:,} Panars** shortly.",
-            ephemeral=True,
-        )
+                # Post the payout request inside the transaction: if the send fails,
+                # the chip debit rolls back so we never take chips without notifying
+                # admins to pay out the panars.
+                await channel.send(content=content, view=view)
+                message = (
+                    f"Withdrawal request for **{fmt_chips(amount)}** submitted. The amount "
+                    f"has been debited from your balance (now **{fmt_chips(new_balance)}**) "
+                    f"and an admin will pay out **{panar_amount:,} Panars** shortly."
+                )
+
+        await interaction.followup.send(message, ephemeral=True)
 
     @app_commands.command(
         name="deposit",
-        description="Convert panars into chips (sends an admin top-up request)",
+        description="Convert Panem Network Panars into chips",
     )
     @app_commands.describe(amount="Amount of panars to deposit (minimum 5,000)")
     async def deposit(
@@ -2652,8 +2698,9 @@ class BettingCog(commands.Cog):
         if not await safe_defer(interaction, ephemeral=True):
             return
 
+        use_bridge = await panem_bridge.active()
         channel = await self._exchange_channel(interaction)
-        if channel is None:
+        if channel is None and not use_bridge:
             await interaction.followup.send(
                 "Deposits aren't set up yet — ask an admin to configure the "
                 "exchange channel.",
@@ -2663,6 +2710,12 @@ class BettingCog(commands.Cog):
 
         # Chips are NOT credited here — an admin takes the panars and credits the
         # chips so nobody can mint chips they didn't pay for.
+        if channel is None:
+            await interaction.followup.send(
+                "Deposits aren't available right now — ask an admin to configure the exchange channel.",
+                ephemeral=True,
+            )
+            return
         member = interaction.user
         async with get_session() as session:
             user = await _get_or_create_user(session, member, current_guild_id())
@@ -2671,6 +2724,59 @@ class BettingCog(commands.Cog):
 
             rate = await get_global_rate("DEPOSIT")
             chip_amount = round(amount * rate)
+
+            if use_bridge and not blocked:
+                cap = await panem_bridge.daily_cap()
+                if cap:
+                    used = await panem_bridge.used_today(session, guild_id, user.discord_id, "DEPOSIT")
+                    if used + amount > cap:
+                        await interaction.followup.send(
+                            f"Daily deposit limit reached: **{max(cap - used, 0):,} Panars** left in the "
+                            f"last 24 hours (limit {cap:,}).",
+                            ephemeral=True,
+                        )
+                        return
+                # Take the Panars first; chips are only minted once the Panem Network confirms the debit.
+                transfer_id = f"sb-deposit-{guild_id}-{user.discord_id}-{uuid.uuid4().hex}"
+                result = await panem_bridge.transfer(guild_id, user.discord_id, transfer_id, -amount)
+                if result.status == panem_bridge.APPLIED:
+                    try:
+                        user.chips += chip_amount
+                        session.add(ChipRequest(
+                            guild_id=guild_id, user_id=user.discord_id, kind="DEPOSIT",
+                            amount=amount, converted_amount=chip_amount, status="DONE",
+                        ))
+                        await session.flush()
+                    except Exception:
+                        await panem_bridge.transfer(guild_id, user.discord_id, transfer_id + "-refund", amount)
+                        raise
+                    await interaction.followup.send(
+                        f"Deposited **{amount:,} Panars** → **{fmt_chips(chip_amount)}**. "
+                        f"Chip balance: **{fmt_chips(user.chips)}**.",
+                        ephemeral=True,
+                    )
+                    return
+                if result.status == panem_bridge.INSUFFICIENT:
+                    await interaction.followup.send(
+                        f"Not enough Panars. You have **{result.panars:,}** in the Panem Network but "
+                        f"asked to deposit **{amount:,}**.",
+                        ephemeral=True,
+                    )
+                    return
+                if result.status == panem_bridge.NO_CITIZEN:
+                    await interaction.followup.send(
+                        "You need a Panem Network citizen profile before you can deposit Panars.",
+                        ephemeral=True,
+                    )
+                    return
+                # UNKNOWN: the debit may or may not have happened. Don't mint chips; an admin can verify.
+                log.error("Panem Network deposit unconfirmed: %s", transfer_id)
+                await interaction.followup.send(
+                    "Couldn't confirm the Panem Network transfer, so no chips were added. If your Panars "
+                    f"went missing, show an admin this reference: `{transfer_id}`.",
+                    ephemeral=True,
+                )
+                return
 
             req = ChipRequest(
                 guild_id=guild_id, user_id=user.discord_id,

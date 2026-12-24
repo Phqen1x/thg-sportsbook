@@ -21,6 +21,10 @@ WITHDRAW_CHANNEL_ID: int | None = (
     if os.environ.get("WITHDRAW_CHANNEL_ID")
     else None
 )
+# Panem Network bot's internal API, used to move Panars directly for /deposit and /withdraw.
+# Leave unset to keep the manual admin-request flow.
+PANEM_NETWORK_URL: str | None = os.environ.get("PANEM_NETWORK_URL") or None
+PANEM_NETWORK_API_KEY: str | None = os.environ.get("PANEM_NETWORK_API_KEY") or None
 # The only server where Panem Sportsbook works. The app can be added anywhere,
 # but commands, components and the Activity refuse to run outside this guild.
 MAIN_GUILD_ID: int = int(os.environ.get("MAIN_GUILD_ID", "706281858253717554"))

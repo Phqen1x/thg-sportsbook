@@ -92,6 +92,8 @@ Copy `.env.example` to `.env` and fill in the values. Required fields are marked
 | `DEFAULT_CHIPS` | No | Starting chip balance for new users (default: `1000`) |
 | `CASHOUT_ALLOWED` | No | Enable early cashout globally (default: `false`) |
 | `CASHOUT_RATE` | No | Fraction of profit paid on cashout (default: `0.65`) |
+| `PANEM_NETWORK_URL` | No | Panem Network bot's internal API (e.g. `http://127.0.0.1:5271`). With the key below, `/deposit` and `/withdraw` transfer Panars instantly instead of posting admin requests |
+| `PANEM_NETWORK_API_KEY` | No | The Panem Network bot's `InternalApiKey` |
 | `WEB_BASE_URL` | No | Public URL of the web app, no trailing slash (default: `http://localhost:8000`) |
 | `WEB_HOST` | No | Bind address (default: `0.0.0.0`) |
 | `WEB_PORT` | No | Port (default: `8000`) |
